@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../ui/components/buttons.dart';
 import '../../ui/components/inputs.dart';
 import '../../ui/theme/tokens.dart';
+import '../audio_output/output_controller.dart';
 import '../player/playback_service.dart';
 import 'ear_calibration.dart';
 import 'ear_calibration_player.dart';
@@ -48,6 +49,8 @@ class _EarCalibrationTabState extends ConsumerState<EarCalibrationTab> {
   EarCalibrationResult? _result;
 
   bool _pausedMainPlayback = false;
+  bool _releasedExclusiveMode = false;
+  AudioOutputController? _capturedOutputController;
   bool _tonePlaying = false;
   bool _audioBusy = false;
   String? _audioError;
@@ -64,26 +67,48 @@ class _EarCalibrationTabState extends ConsumerState<EarCalibrationTab> {
   @override
   void dispose() {
     _nameController.dispose();
+    if (_releasedExclusiveMode) {
+      _releasedExclusiveMode = false;
+      final out = _capturedOutputController;
+      if (out != null) {
+        unawaited(out.applyToPlayer());
+      }
+    }
     unawaited(_tonePlayer.dispose());
     super.dispose();
   }
 
-  Future<void> _pauseMusicIfNeeded() async {
+  Future<void> _prepareAudioSession() async {
     try {
       final snap = ref.read(playbackServiceProvider);
+      final playback = ref.read(playbackServiceProvider.notifier);
       if (snap.isPlaying) {
-        await ref.read(playbackServiceProvider.notifier).pause();
+        await playback.pause();
         _pausedMainPlayback = true;
+      }
+      if (playback.exclusiveApplied) {
+        _capturedOutputController = ref.read(audioOutputProvider.notifier);
+        await playback.configureWasapi(exclusive: false);
+        _releasedExclusiveMode = true;
       }
     } catch (_) {}
   }
 
-  Future<void> _resumeMusicIfPaused() async {
-    if (!_pausedMainPlayback) return;
-    _pausedMainPlayback = false;
-    try {
-      await ref.read(playbackServiceProvider.notifier).playResume();
-    } catch (_) {}
+  Future<void> _restoreAudioSession({required bool resumeMusic}) async {
+    if (_releasedExclusiveMode) {
+      _releasedExclusiveMode = false;
+      try {
+        await ref.read(audioOutputProvider.notifier).applyToPlayer();
+      } catch (_) {}
+    }
+    if (resumeMusic && _pausedMainPlayback) {
+      _pausedMainPlayback = false;
+      try {
+        await ref.read(playbackServiceProvider.notifier).playResume();
+      } catch (_) {}
+    } else if (!resumeMusic) {
+      _pausedMainPlayback = false;
+    }
   }
 
   Future<void> _playCurrentCue({
@@ -120,7 +145,7 @@ class _EarCalibrationTabState extends ConsumerState<EarCalibrationTab> {
   }
 
   Future<void> _startCalibration() async {
-    await _pauseMusicIfNeeded();
+    await _prepareAudioSession();
     if (!mounted) return;
     setState(() {
       _savedNotice = null;
@@ -200,9 +225,7 @@ class _EarCalibrationTabState extends ConsumerState<EarCalibrationTab> {
 
   Future<void> _cancelCalibration({bool resumeMusic = true}) async {
     await _tonePlayer.stopTone();
-    if (resumeMusic) {
-      await _resumeMusicIfPaused();
-    }
+    await _restoreAudioSession(resumeMusic: resumeMusic);
     if (!mounted) return;
     setState(() {
       _tonePlaying = false;
@@ -242,7 +265,7 @@ class _EarCalibrationTabState extends ConsumerState<EarCalibrationTab> {
     );
 
     await ref.read(equalizerProvider.notifier).saveAndApplyEarProfile(profile);
-    await _resumeMusicIfPaused();
+    await _restoreAudioSession(resumeMusic: true);
     if (!mounted) return;
     setState(() {
       _savedNotice = 'Saved and applied "$name".';
@@ -733,10 +756,10 @@ class _EarCalibrationTabState extends ConsumerState<EarCalibrationTab> {
         children: [
           Row(
             children: [
-              const Icon(
+              Icon(
                 FluentIcons.check_mark,
                 size: 16,
-                color: WaveColors.success,
+                color: dark ? WaveColors.success : const Color(0xFF107C41),
               ),
               const SizedBox(width: 8),
               Expanded(
